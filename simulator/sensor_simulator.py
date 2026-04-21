@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+"""Zerobus IoT sensor simulator.
+
+Streams synthetic sensor readings into a Unity Catalog Delta table via the
+Databricks Zerobus Ingest API. Intended to be run from a laptop during a live
+demo so the "no message bus, no broker, just push" story is visible.
+
+Example:
+    pip install -r simulator/requirements.txt
+    python simulator/sensor_simulator.py --rate 100 --duration 120 --anomaly-rate 0.02
+"""
+
+from __future__ import annotations
+
+import argparse
+import math
+import os
+import random
+import signal
+import sys
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+try:
+    from zerobus.sdk.sync import ZerobusSdk
+    from zerobus.sdk.shared import RecordType, StreamConfigurationOptions, TableProperties
+
+except ImportError:
+    sys.stderr.write(
+        "error: databricks-zerobus-ingest-sdk not installed. "
+        "Run: pip install -r simulator/requirements.txt\n"
+    )
+    raise
+
+
+SENSORS = {
+    # sensor_type -> (unit, baseline, amplitude, noise_sigma, alert_abs_threshold)
+    "temperature": ("C",   65.0, 8.0, 0.8, 90.0),
+    "humidity":    ("%",   45.0, 12.0, 1.5, 85.0),
+    "vibration":   ("mm/s", 2.5, 1.2, 0.3, 8.0),
+    "pressure":    ("kPa", 101.3, 0.8, 0.2, 110.0),
+}
+
+DEFAULT_SITES = ["plant-01", "plant-02", "warehouse-a", "warehouse-b", "lab-03"]
+
+
+@dataclass
+class Device:
+    device_id: str
+    site: str
+    sensor_type: str
+    phase: float  # per-device phase offset so readings don't all move together
+
+
+def build_fleet(sites: list[str], devices_per_site: int) -> list[Device]:
+    fleet: list[Device] = []
+    for site in sites:
+        for i in range(devices_per_site):
+            for sensor in SENSORS:
+                fleet.append(
+                    Device(
+                        device_id=f"{site}-{sensor[:3]}-{i:03d}",
+                        site=site,
+                        sensor_type=sensor,
+                        phase=random.random() * 2 * math.pi,
+                    )
+                )
+    return fleet
+
+
+def _utc_epoch_millis() -> int:
+    """UTC instant as Unix epoch milliseconds (Zerobus JSON maps UC TIMESTAMP to int64)."""
+    return int(datetime.now(timezone.utc).timestamp() * 1000)
+
+
+def make_reading(dev: Device, t: float, anomaly_rate: float) -> dict:
+    unit, baseline, amp, sigma, threshold = SENSORS[dev.sensor_type]
+    # baseline + slow sinusoidal drift (period ~5 min) + gaussian noise
+    drift = amp * math.sin(dev.phase + (2 * math.pi * t / 300.0))
+    value = baseline + drift + random.gauss(0.0, sigma)
+
+    status = "OK"
+    if random.random() < anomaly_rate:
+        # inject a clearly anomalous spike above threshold
+        value = threshold + abs(random.gauss(5.0, 2.0))
+        status = "ALERT"
+    elif abs(value - baseline) > 2.5 * sigma:
+        status = "WARN"
+
+    ts_ms = _utc_epoch_millis()
+    return {
+        "device_id": dev.device_id,
+        "site": dev.site,
+        "sensor_type": dev.sensor_type,
+        "reading_value": round(value, 3),
+        "unit": unit,
+        "status": status,
+        "event_time": ts_ms,
+        "ingestion_time": ts_ms,
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--rate", type=float, default=100.0,
+                        help="target events per second (default: 100)")
+    parser.add_argument("--duration", type=float, default=0.0,
+                        help="run for N seconds, 0 = run until Ctrl-C (default: 0)")
+    parser.add_argument("--anomaly-rate", type=float, default=0.01,
+                        help="fraction of records flagged as ALERT (default: 0.01)")
+    parser.add_argument("--devices-per-site", type=int, default=10,
+                        help="devices per site per sensor type (default: 10)")
+    parser.add_argument("--sites", nargs="+", default=DEFAULT_SITES,
+                        help=f"site names (default: {' '.join(DEFAULT_SITES)})")
+    parser.add_argument("--flush-every", type=int, default=500,
+                        help="flush() after N records (default: 500)")
+    parser.add_argument("--env-file", default=None,
+                        help="path to .env (default: repo root .env)")
+    args = parser.parse_args()
+
+    repo_root = Path(__file__).resolve().parent.parent
+    load_dotenv(args.env_file or repo_root / ".env")
+
+    host = os.environ.get("DATABRICKS_HOST")
+    client_id = os.environ.get("ZB_CLIENT_ID")
+    client_secret = os.environ.get("ZB_CLIENT_SECRET")
+    table_fqn = os.environ.get("ZB_TABLE_FQN")
+    missing = [k for k, v in (
+        ("DATABRICKS_HOST", host),
+        ("ZB_CLIENT_ID", client_id),
+        ("ZB_CLIENT_SECRET", client_secret),
+        ("ZB_TABLE_FQN", table_fqn),
+    ) if not v]
+    if missing:
+        sys.stderr.write(f"error: missing env vars: {', '.join(missing)}\n")
+        return 2
+
+    fleet = build_fleet(args.sites, args.devices_per_site)
+    print(f"zerobus simulator: {len(fleet)} virtual sensors across "
+          f"{len(args.sites)} sites -> {table_fqn}")
+    print(f"target rate: {args.rate:.0f} events/s  "
+          f"anomaly rate: {args.anomaly_rate:.2%}  "
+          f"duration: {'infinite' if args.duration == 0 else f'{args.duration:.0f}s'}")
+
+    sdk = ZerobusSdk(
+        "1444828305810485.zerobus.us-west-2.cloud.databricks.com",
+        "https://e2-demo-field-eng.cloud.databricks.com"
+    )
+    table_properties = TableProperties(table_name=table_fqn)
+    options = StreamConfigurationOptions(record_type=RecordType.JSON)
+    stream = sdk.create_stream(client_id, client_secret, table_properties, options)
+
+    stopping = False
+
+    def _handle_sigint(signum, frame):
+        nonlocal stopping
+        stopping = True
+        print("\n^C received, draining...", flush=True)
+
+    signal.signal(signal.SIGINT, _handle_sigint)
+
+    started = time.monotonic()
+    next_tick = started
+    interval = 1.0 / args.rate if args.rate > 0 else 0.0
+    sent = 0
+    last_report = started
+
+    try:
+        while not stopping:
+            if args.duration and (time.monotonic() - started) >= args.duration:
+                break
+
+            dev = fleet[sent % len(fleet)]
+            record = make_reading(dev, time.monotonic() - started, args.anomaly_rate)
+            stream.ingest_record_nowait(record)
+            sent += 1
+
+            if sent % args.flush_every == 0:
+                stream.flush()
+
+            now = time.monotonic()
+            if now - last_report >= 2.0:
+                rate = sent / (now - started)
+                print(f"  sent={sent:>8}  rate={rate:7.1f}/s  "
+                      f"elapsed={now - started:6.1f}s", flush=True)
+                last_report = now
+
+            next_tick += interval
+            sleep_for = next_tick - time.monotonic()
+            if sleep_for > 0:
+                time.sleep(sleep_for)
+            else:
+                # falling behind target rate — skip pacing and continue
+                next_tick = time.monotonic()
+    finally:
+        print("flushing final batch...")
+        stream.flush()
+        stream.close()
+        elapsed = time.monotonic() - started
+        avg = sent / elapsed if elapsed else 0
+        print(f"done: sent={sent} in {elapsed:.1f}s (avg {avg:.0f}/s)")
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
