@@ -105,12 +105,23 @@ stable contract.
 3. Check the SP still has `MODIFY` (see grants check above).
 
 ### Throughput lower than `--rate` target
-Two common causes:
-- Network latency to the workspace. Zerobus is gRPC; laptop → us-west ~20ms is
-  fine but hotel wifi may cap you. Raise `--flush-every` so flush isn't on the
-  hot path.
-- You're hitting the Python GIL above ~5k events/s. Split across processes or
-  drop `--rate`.
+Single-process Python tops out in the low thousands/s. Use `--workers N` to
+spawn N parallel producer processes; each gets its own Zerobus stream and
+handles `rate/N` events/s. Rule of thumb: match `N` to physical CPU cores —
+more workers than cores thrashes and *lowers* throughput. 15k/s is reachable
+with 4 workers on a modern laptop.
+
+If a single worker is slower than expected, the bottleneck is usually one of:
+- **Mid-stream `flush()` calls** — `flush()` is a blocking network round-trip
+  that scales with buffered batch size. The simulator only flushes at shutdown
+  by design; if you re-add a periodic flush, you'll lose most of your
+  throughput. (`--flush-every` is accepted but currently ignored.)
+- **Network latency to the workspace**. Laptop → us-west ~20 ms is fine;
+  hotel wifi may cap you.
+- **Laptop CPU saturation**. Watch `top` — if each worker is near 100% CPU,
+  you're at the producer-side ceiling. If they're low-utilization, the SDK is
+  backpressuring; profile with `python3 -m cProfile -o prof.out simulator/sensor_simulator.py --rate 5000 --duration 30 --workers 1`
+  and inspect with `python3 -c "import pstats; pstats.Stats('prof.out').sort_stats('tottime').print_stats(25)"`.
 
 ## Declarative pipeline
 

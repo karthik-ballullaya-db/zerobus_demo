@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import multiprocessing
 import os
 import random
 import signal
@@ -22,6 +23,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+import logging
 
 from dotenv import load_dotenv
 
@@ -35,6 +37,9 @@ except ImportError:
         "Run: pip install -r simulator/requirements.txt\n"
     )
     raise
+
+logging.basicConfig(level=logging.WARNING)
+logger = logging.getLogger(__name__)
 
 
 SENSORS = {
@@ -72,9 +77,9 @@ def build_fleet(sites: list[str], devices_per_site: int) -> list[Device]:
     return fleet
 
 
-def _utc_epoch_millis() -> int:
-    """UTC instant as Unix epoch milliseconds (Zerobus JSON maps UC TIMESTAMP to int64)."""
-    return int(datetime.now(timezone.utc).timestamp() * 1000)
+def _utc_epoch() -> float:
+    """UTC instant as Unix epoch seconds."""
+    return time.time()
 
 
 def make_reading(dev: Device, t: float, anomaly_rate: float) -> dict:
@@ -91,7 +96,7 @@ def make_reading(dev: Device, t: float, anomaly_rate: float) -> dict:
     elif abs(value - baseline) > 2.5 * sigma:
         status = "WARN"
 
-    ts_ms = _utc_epoch_millis()
+    ts = _utc_epoch()
     return {
         "device_id": dev.device_id,
         "site": dev.site,
@@ -99,15 +104,83 @@ def make_reading(dev: Device, t: float, anomaly_rate: float) -> dict:
         "reading_value": round(value, 3),
         "unit": unit,
         "status": status,
-        "event_time": ts_ms,
-        "ingestion_time": ts_ms,
+        "event_time": ts,
     }
+
+
+def _run_producer(
+    worker_id: int,
+    fleet: list[Device],
+    rate: float,
+    duration: float,
+    anomaly_rate: float,
+    flush_every: int,
+    client_id: str,
+    client_secret: str,
+    table_fqn: str,
+) -> None:
+    """Single-process producer loop. Creates its own Zerobus stream."""
+    tag = f"[w{worker_id}]"
+    sdk = ZerobusSdk(
+        "1444828305810485.zerobus.us-west-2.cloud.databricks.com",
+        "https://e2-demo-field-eng.cloud.databricks.com",
+    )
+    table_properties = TableProperties(table_name=table_fqn)
+    options = StreamConfigurationOptions(record_type=RecordType.JSON)
+    stream = sdk.create_stream(client_id, client_secret, table_properties, options)
+
+    stopping = False
+
+    def _handle_sigint(signum, frame):
+        nonlocal stopping
+        stopping = True
+        print(f"\n{tag} ^C received, draining...", flush=True)
+
+    signal.signal(signal.SIGINT, _handle_sigint)
+
+    started = time.monotonic()
+    next_tick = started
+    interval = 1.0 / rate if rate > 0 else 0.0
+    sent = 0
+    last_report = started
+
+    try:
+        while not stopping:
+            if duration and (time.monotonic() - started) >= duration:
+                break
+
+            dev = fleet[sent % len(fleet)]
+            record = make_reading(dev, time.monotonic() - started, anomaly_rate)
+            stream.ingest_record_nowait(record)
+            sent += 1
+
+            # now = time.monotonic()
+            # if now - last_report >= 2.0:
+            #     r = sent / (now - started)
+            #     print(f"{tag} sent={sent:>8}  rate={r:7.1f}/s  "
+            #           f"elapsed={now - started:6.1f}s", flush=True)
+            #     last_report = now
+
+            next_tick += interval
+            sleep_for = next_tick - time.monotonic()
+            if sleep_for > 0:
+                time.sleep(sleep_for)
+            else:
+                # falling behind target rate — skip pacing and continue
+                next_tick = time.monotonic()
+    finally:
+        print(f"{tag} flushing final batch...", flush=True)
+        stream.flush()
+        stream.close()
+        elapsed = time.monotonic() - started
+        avg = sent / elapsed if elapsed else 0
+        print(f"{tag} done: sent={sent} in {elapsed:.1f}s (avg {avg:.0f}/s)", flush=True)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rate", type=float, default=100.0,
-                        help="target events per second (default: 100)")
+                        help="target events per second, aggregated across workers (default: 100)")
     parser.add_argument("--duration", type=float, default=0.0,
                         help="run for N seconds, 0 = run until Ctrl-C (default: 0)")
     parser.add_argument("--anomaly-rate", type=float, default=0.01,
@@ -118,9 +191,16 @@ def main() -> int:
                         help=f"site names (default: {' '.join(DEFAULT_SITES)})")
     parser.add_argument("--flush-every", type=int, default=500,
                         help="flush() after N records (default: 500)")
+    parser.add_argument("--workers", type=int, default=1,
+                        help="parallel producer processes; aggregate --rate is divided "
+                             "evenly across them (default: 1). Use 4+ for rates above ~5000/s.")
     parser.add_argument("--env-file", default=None,
                         help="path to .env (default: repo root .env)")
     args = parser.parse_args()
+
+    if args.workers < 1:
+        sys.stderr.write("error: --workers must be >= 1\n")
+        return 2
 
     repo_root = Path(__file__).resolve().parent.parent
     load_dotenv(args.env_file or repo_root / ".env")
@@ -142,67 +222,38 @@ def main() -> int:
     fleet = build_fleet(args.sites, args.devices_per_site)
     print(f"zerobus simulator: {len(fleet)} virtual sensors across "
           f"{len(args.sites)} sites -> {table_fqn}")
-    print(f"target rate: {args.rate:.0f} events/s  "
+    print(f"target rate: {args.rate:.0f} events/s  workers: {args.workers}  "
           f"anomaly rate: {args.anomaly_rate:.2%}  "
           f"duration: {'infinite' if args.duration == 0 else f'{args.duration:.0f}s'}")
 
-    sdk = ZerobusSdk(
-        "1444828305810485.zerobus.us-west-2.cloud.databricks.com",
-        "https://e2-demo-field-eng.cloud.databricks.com"
-    )
-    table_properties = TableProperties(table_name=table_fqn)
-    options = StreamConfigurationOptions(record_type=RecordType.JSON)
-    stream = sdk.create_stream(client_id, client_secret, table_properties, options)
+    if args.workers == 1:
+        _run_producer(
+            0, fleet, args.rate, args.duration, args.anomaly_rate,
+            args.flush_every, client_id, client_secret, table_fqn,
+        )
+        return 0
 
-    stopping = False
+    per_worker_rate = args.rate / args.workers
+    shards = [fleet[i::args.workers] for i in range(args.workers)]
+    procs: list[multiprocessing.Process] = []
+    for i in range(args.workers):
+        p = multiprocessing.Process(
+            target=_run_producer,
+            args=(i, shards[i], per_worker_rate, args.duration, args.anomaly_rate,
+                  args.flush_every, client_id, client_secret, table_fqn),
+            name=f"zerobus-worker-{i}",
+        )
+        p.start()
+        procs.append(p)
 
-    def _handle_sigint(signum, frame):
-        nonlocal stopping
-        stopping = True
-        print("\n^C received, draining...", flush=True)
-
-    signal.signal(signal.SIGINT, _handle_sigint)
-
-    started = time.monotonic()
-    next_tick = started
-    interval = 1.0 / args.rate if args.rate > 0 else 0.0
-    sent = 0
-    last_report = started
-
+    # Ctrl-C in the foreground terminal is delivered to the whole process
+    # group; each child installs its own SIGINT handler and drains.
     try:
-        while not stopping:
-            if args.duration and (time.monotonic() - started) >= args.duration:
-                break
-
-            dev = fleet[sent % len(fleet)]
-            record = make_reading(dev, time.monotonic() - started, args.anomaly_rate)
-            stream.ingest_record_nowait(record)
-            sent += 1
-
-            if sent % args.flush_every == 0:
-                stream.flush()
-
-            now = time.monotonic()
-            if now - last_report >= 2.0:
-                rate = sent / (now - started)
-                print(f"  sent={sent:>8}  rate={rate:7.1f}/s  "
-                      f"elapsed={now - started:6.1f}s", flush=True)
-                last_report = now
-
-            next_tick += interval
-            sleep_for = next_tick - time.monotonic()
-            if sleep_for > 0:
-                time.sleep(sleep_for)
-            else:
-                # falling behind target rate — skip pacing and continue
-                next_tick = time.monotonic()
-    finally:
-        print("flushing final batch...")
-        stream.flush()
-        stream.close()
-        elapsed = time.monotonic() - started
-        avg = sent / elapsed if elapsed else 0
-        print(f"done: sent={sent} in {elapsed:.1f}s (avg {avg:.0f}/s)")
+        for p in procs:
+            p.join()
+    except KeyboardInterrupt:
+        for p in procs:
+            p.join()
 
     return 0
 

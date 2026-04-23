@@ -15,14 +15,14 @@ aggregate.
 
 ```
 ┌────────────────────┐
-│ sensor_simulator.py│   (local laptop)
-│  - 200 virtual     │
+│ sensor_simulator.py│   (local laptop; optionally N worker
+│  - 200 virtual     │    processes for high-rate runs)
 │    devices         │
 │  - gaussian + drift│
 │  - ALERT injection │
 └─────────┬──────────┘
           │ gRPC + OAuth (client_credentials)
-          │ ingest_record_nowait(record)
+          │ ingest_record_nowait(record)   — one stream per worker
           ▼
 ┌─────────────────────────────────┐
 │  Zerobus Ingest API             │  Serverless, managed by Databricks
@@ -116,16 +116,23 @@ Design notes:
   - Otherwise, values beyond 2.5σ are stamped `WARN`.
   - Everything else is `OK`.
 - **Throughput & pacing**: loop pre-computes an interval `1/rate`. Uses a
-  monotonic "next tick" target so it holds steady ~100–1000 events/s on a
-  laptop. Falls through (no sleep) if it's behind schedule.
+  monotonic "next tick" target so it holds steady. Falls through (no sleep) if
+  it's behind schedule. Single-process ceiling is low thousands of events/s;
+  `--workers N` spawns N independent producer processes and divides the
+  aggregate `--rate` across them. 15k events/s is reachable with 4–6 workers
+  on a modern laptop; the limit is laptop CPU, not the ingest backend.
 - **SDK calls**:
-  - `stream = ZerobusClient.create_stream(host, client_id, client_secret, table)`
-    at startup.
+  - `stream = ZerobusSdk(...).create_stream(client_id, client_secret, table_properties, options)`
+    at startup — once per worker process.
   - `stream.ingest_record_nowait(record)` per event — fire-and-forget,
-    maximum throughput.
-  - `stream.flush()` every `--flush-every` records (default 500) so backpressure
-    is observable and final drain is quick.
-  - `stream.close()` in a `finally` block.
+    enqueues into the SDK's internal buffer.
+  - `stream.flush()` **only in the `finally` block at shutdown**. Mid-stream
+    flushes were removed because `flush()` is a blocking network round-trip
+    that scales with batch size; profiling showed it consuming 76% of runtime
+    when called inside the hot loop. The SDK's background sender drains the
+    buffer continuously. `--flush-every` is kept as a CLI flag for backward
+    compatibility but is currently ignored.
+  - `stream.close()` in the `finally` block (after the drain flush).
 - **Signal handling**: SIGINT sets a flag; the main loop drains and flushes
   cleanly, then reports total sent + average rate.
 

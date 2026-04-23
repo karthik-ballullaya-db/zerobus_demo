@@ -16,11 +16,6 @@ CREATE OR REPLACE TABLE ${ZB_CATALOG}.${ZB_SCHEMA}.${ZB_TABLE} (
   reading_value  DOUBLE   NOT NULL,
   unit           STRING,
   status         STRING,
-  event_time     TIMESTAMP NOT NULL,
-  ingestion_time TIMESTAMP NOT NULL
-)
-USING DELTA
-TBLPROPERTIES (
-  'delta.enableChangeDataFeed' = 'true'
+  event_time     DOUBLE   NOT NULL
 )
 COMMENT 'Zerobus bronze: raw sensor records pushed directly via the Zerobus Ingest API';

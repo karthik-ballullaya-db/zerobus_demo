@@ -66,14 +66,25 @@ bash dashboard/deploy.sh
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r simulator/requirements.txt
 
-# default: 100 events/s, infinite, 1% ALERTs
+# default: 100 events/s, single process, infinite, 1% ALERTs
 python simulator/sensor_simulator.py
 
 # demo-friendly, short burst with loud anomalies
 python simulator/sensor_simulator.py --rate 200 --duration 90 --anomaly-rate 0.15
+
+# high-throughput: 15k events/s across 4 producer processes
+python simulator/sensor_simulator.py --rate 15000 --workers 4 --duration 120
 ```
 
 The script loads `.env` from the repo root (written by `setup/02_create_service_principal.sh`).
+
+**`--workers N`** runs N parallel producer processes (each with its own Zerobus
+stream) and divides the aggregate `--rate` across them. Single-threaded Python
+tops out in the low thousands/s because of SDK-side work; splitting across
+processes is how we reach 10k+ events/s. Tune `N` to your physical core count
+— more workers than cores hurts throughput. Records are buffered by the SDK
+and flushed once at shutdown (the `flushing final batch...` line may take a
+few seconds to complete on a long run — don't kill the process mid-drain).
 
 ## Live demo flow (~6 minutes)
 

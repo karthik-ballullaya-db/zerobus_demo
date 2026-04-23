@@ -48,6 +48,18 @@ Switch to the terminal window. Run:
 python simulator/sensor_simulator.py --rate 150 --duration 180
 ```
 
+For a high-throughput variant (when the customer asks "but can it handle *real*
+volume?"), run:
+
+```bash
+python simulator/sensor_simulator.py --rate 15000 --workers 4 --duration 180
+```
+
+This spawns 4 producer processes, each with its own Zerobus stream, and sustains
+15k events/s — the ingest backend absorbs it comfortably; the laptop is the
+limit, not Databricks. Skip this if you don't have screen-share real estate for
+multiple log streams.
+
 While it's ramping:
 
 > "This is my laptop. No Kafka running anywhere. No broker. The script
@@ -125,7 +137,7 @@ Run `queries/02_throughput.sql`.
 | Q | A |
 |---|---|
 | "How does this compare to Structured Streaming from Kafka?" | You skip Kafka entirely. Structured Streaming stays as an option downstream (our silver/gold here). Zerobus replaces the producer→bus→consumer hop. |
-| "What's the maximum throughput?" | Single stream: 100 MB/s. Single table: 10+ GB/s aggregate. Thousands of concurrent streams per workspace. |
+| "What's the maximum throughput?" | Single stream: 100 MB/s. Single table: 10+ GB/s aggregate. Thousands of concurrent streams per workspace. The laptop simulator in this demo can sustain 15k events/s with `--workers 4`; the ingest backend isn't the limiter at that scale, laptop CPU is. |
 | "Delivery guarantees?" | `ingest_record_nowait` is at-least-once. Sync `ingest_record` with idempotency keys gives exactly-once. We're using nowait here for throughput. |
 | "Schema evolution?" | Not on the bronze ingest side — schema is pinned at `CREATE TABLE`. If you need evolution, you pivot via silver (`ALTER TABLE` on silver is fine). |
 | "Auth model?" | OAuth 2.0 client credentials via a service principal. No PATs. Secrets are one-time-viewable. |

@@ -8,7 +8,7 @@ surfaces anomalies.
 
 import dlt
 from pyspark.sql import functions as F
-from pyspark.sql.types import DoubleType
+from pyspark.sql.types import DoubleType, TimestampType
 
 
 BRONZE = "karthik_auto_validator_1.iot.sensor_readings"
@@ -34,7 +34,7 @@ SENSOR_THRESHOLDS = {
 def sensor_readings_clean():
     return (
         spark.readStream.table(BRONZE)
-        .drop("ingestion_time")
+        .withColumn("event_time", F.col("event_time").cast(TimestampType()))
         .withColumn("ingestion_time", F.current_timestamp())
         .withColumn("reading_value", F.col("reading_value").cast(DoubleType()))
         .withColumn("ingest_lag_ms",
