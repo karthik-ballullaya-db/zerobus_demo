@@ -19,6 +19,7 @@ import os
 import random
 import signal
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -114,12 +115,18 @@ def _run_producer(
     rate: float,
     duration: float,
     anomaly_rate: float,
-    flush_every: int,
+    flush_interval: float,
     client_id: str,
     client_secret: str,
     table_fqn: str,
 ) -> None:
-    """Single-process producer loop. Creates its own Zerobus stream."""
+    """Single-process producer loop. Creates its own Zerobus stream.
+
+    A background daemon thread calls stream.flush() every `flush_interval`
+    seconds so records become queryable with bounded latency without blocking
+    the hot producer loop. Set flush_interval=0 to disable (records will only
+    be flushed at shutdown — max throughput, unbounded freshness).
+    """
     tag = f"[w{worker_id}]"
     sdk = ZerobusSdk(
         "1444828305810485.zerobus.us-west-2.cloud.databricks.com",
@@ -129,23 +136,34 @@ def _run_producer(
     options = StreamConfigurationOptions(record_type=RecordType.JSON)
     stream = sdk.create_stream(client_id, client_secret, table_properties, options)
 
-    stopping = False
+    stop_event = threading.Event()
 
     def _handle_sigint(signum, frame):
-        nonlocal stopping
-        stopping = True
+        stop_event.set()
         print(f"\n{tag} ^C received, draining...", flush=True)
 
     signal.signal(signal.SIGINT, _handle_sigint)
+
+    def _flush_loop():
+        # wait() returns True if stop_event was set (shutdown), False on timeout (normal cadence).
+        while not stop_event.wait(flush_interval):
+            try:
+                stream.flush()
+            except Exception as e:
+                print(f"{tag} background flush error: {e}", flush=True)
+
+    flusher: threading.Thread | None = None
+    if flush_interval > 0:
+        flusher = threading.Thread(target=_flush_loop, name=f"zerobus-flusher-{worker_id}", daemon=True)
+        flusher.start()
 
     started = time.monotonic()
     next_tick = started
     interval = 1.0 / rate if rate > 0 else 0.0
     sent = 0
-    last_report = started
 
     try:
-        while not stopping:
+        while not stop_event.is_set():
             if duration and (time.monotonic() - started) >= duration:
                 break
 
@@ -153,13 +171,6 @@ def _run_producer(
             record = make_reading(dev, time.monotonic() - started, anomaly_rate)
             stream.ingest_record_nowait(record)
             sent += 1
-
-            # now = time.monotonic()
-            # if now - last_report >= 2.0:
-            #     r = sent / (now - started)
-            #     print(f"{tag} sent={sent:>8}  rate={r:7.1f}/s  "
-            #           f"elapsed={now - started:6.1f}s", flush=True)
-            #     last_report = now
 
             next_tick += interval
             sleep_for = next_tick - time.monotonic()
@@ -169,6 +180,9 @@ def _run_producer(
                 # falling behind target rate — skip pacing and continue
                 next_tick = time.monotonic()
     finally:
+        stop_event.set()
+        if flusher is not None:
+            flusher.join(timeout=max(flush_interval * 2, 5.0))
         print(f"{tag} flushing final batch...", flush=True)
         stream.flush()
         stream.close()
@@ -189,8 +203,10 @@ def main() -> int:
                         help="devices per site per sensor type (default: 10)")
     parser.add_argument("--sites", nargs="+", default=DEFAULT_SITES,
                         help=f"site names (default: {' '.join(DEFAULT_SITES)})")
-    parser.add_argument("--flush-every", type=int, default=500,
-                        help="flush() after N records (default: 500)")
+    parser.add_argument("--flush-interval", type=float, default=2.0,
+                        help="seconds between background flush() calls (default: 2.0). "
+                             "Lower = fresher data, slightly less throughput. "
+                             "Set to 0 to disable (flush only at shutdown; max throughput).")
     parser.add_argument("--workers", type=int, default=1,
                         help="parallel producer processes; aggregate --rate is divided "
                              "evenly across them (default: 1). Use 4+ for rates above ~5000/s.")
@@ -229,7 +245,7 @@ def main() -> int:
     if args.workers == 1:
         _run_producer(
             0, fleet, args.rate, args.duration, args.anomaly_rate,
-            args.flush_every, client_id, client_secret, table_fqn,
+            args.flush_interval, client_id, client_secret, table_fqn,
         )
         return 0
 
@@ -240,7 +256,7 @@ def main() -> int:
         p = multiprocessing.Process(
             target=_run_producer,
             args=(i, shards[i], per_worker_rate, args.duration, args.anomaly_rate,
-                  args.flush_every, client_id, client_secret, table_fqn),
+                  args.flush_interval, client_id, client_secret, table_fqn),
             name=f"zerobus-worker-{i}",
         )
         p.start()

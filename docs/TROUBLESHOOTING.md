@@ -112,16 +112,31 @@ more workers than cores thrashes and *lowers* throughput. 15k/s is reachable
 with 4 workers on a modern laptop.
 
 If a single worker is slower than expected, the bottleneck is usually one of:
-- **Mid-stream `flush()` calls** — `flush()` is a blocking network round-trip
-  that scales with buffered batch size. The simulator only flushes at shutdown
-  by design; if you re-add a periodic flush, you'll lose most of your
-  throughput. (`--flush-every` is accepted but currently ignored.)
+- **Flush cadence too aggressive**. `flush()` is a blocking network round-trip
+  that scales with buffered batch size. The default `--flush-interval 2.0`
+  is a good balance. If you set it very low (e.g. 0.2s) throughput will drop
+  noticeably; if you set it to `0` it goes away entirely but data freshness
+  collapses — see the next entry.
 - **Network latency to the workspace**. Laptop → us-west ~20 ms is fine;
   hotel wifi may cap you.
 - **Laptop CPU saturation**. Watch `top` — if each worker is near 100% CPU,
   you're at the producer-side ceiling. If they're low-utilization, the SDK is
-  backpressuring; profile with `python3 -m cProfile -o prof.out simulator/sensor_simulator.py --rate 5000 --duration 30 --workers 1`
+  backpressuring; profile with `python3 -m cProfile -o prof.out simulator/sensor_simulator.py --rate 5000 --duration 30 --workers 1 --flush-interval 0`
   and inspect with `python3 -c "import pstats; pstats.Stats('prof.out').sort_stats('tottime').print_stats(25)"`.
+
+### `seconds_since_last_row` stays tens of seconds or minutes behind
+Records are enqueued by `ingest_record_nowait` but only become queryable after
+`flush()`. The simulator flushes every `--flush-interval` seconds from a
+background daemon thread (default 2 s). If freshness is much worse than that:
+- You passed `--flush-interval 0`, which disables periodic flushing entirely
+  — records will only flush at shutdown. Drop that flag, or set a small value
+  like `1.0`.
+- The background flush thread is hitting errors. Look for
+  `[wN] background flush error: ...` lines in the simulator output — most
+  commonly an auth or network issue that also blocks the foreground flush.
+- The pipeline is lagging, not Zerobus. Check the Lakeflow UI for the
+  `zerobus_iot_demo` pipeline — if silver/gold are backed up, the bronze rows
+  are landing fine but the trend/anomaly dashboards will look stale.
 
 ## Declarative pipeline
 

@@ -126,13 +126,18 @@ Design notes:
     at startup — once per worker process.
   - `stream.ingest_record_nowait(record)` per event — fire-and-forget,
     enqueues into the SDK's internal buffer.
-  - `stream.flush()` **only in the `finally` block at shutdown**. Mid-stream
-    flushes were removed because `flush()` is a blocking network round-trip
-    that scales with batch size; profiling showed it consuming 76% of runtime
-    when called inside the hot loop. The SDK's background sender drains the
-    buffer continuously. `--flush-every` is kept as a CLI flag for backward
-    compatibility but is currently ignored.
-  - `stream.close()` in the `finally` block (after the drain flush).
+  - `stream.flush()` on a **time-based cadence from a background daemon thread**
+    (default every 2 s, via `--flush-interval`). `flush()` is a blocking
+    network round-trip; calling it inside the hot loop consumed 76% of
+    runtime in profiling, and not calling it at all left records buffered
+    for over a minute before the SDK's own flush kicked in. Running it from a
+    separate thread decouples flush cadence from record cadence — the producer
+    loop stays unblocked while data freshness is bounded to roughly
+    `flush-interval + 1 s`. Pass `--flush-interval 0` to disable (max
+    throughput, unbounded freshness).
+  - A final `stream.flush()` in the `finally` block drains everything before
+    `stream.close()`. On long, high-rate runs this final flush can take
+    several seconds — don't kill the process mid-drain.
 - **Signal handling**: SIGINT sets a flag; the main loop drains and flushes
   cleanly, then reports total sent + average rate.
 

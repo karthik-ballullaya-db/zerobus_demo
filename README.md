@@ -82,9 +82,16 @@ The script loads `.env` from the repo root (written by `setup/02_create_service_
 stream) and divides the aggregate `--rate` across them. Single-threaded Python
 tops out in the low thousands/s because of SDK-side work; splitting across
 processes is how we reach 10k+ events/s. Tune `N` to your physical core count
-— more workers than cores hurts throughput. Records are buffered by the SDK
-and flushed once at shutdown (the `flushing final batch...` line may take a
-few seconds to complete on a long run — don't kill the process mid-drain).
+— more workers than cores hurts throughput.
+
+**`--flush-interval S`** (default `2.0`) sets how often a background daemon
+thread inside each worker calls `stream.flush()`. `flush()` is what makes the
+buffered records visible in the Delta table; without it, `ingest_record_nowait`
+can sit in the SDK's queue for over a minute. The timer thread keeps the hot
+producer loop unblocked while bounding data freshness to roughly `flush-interval
++ 1s`. Set to `0` to disable background flushing (max throughput, unbounded
+freshness — records only flush at shutdown). Lower values give fresher data at
+a small throughput cost.
 
 ## Live demo flow (~6 minutes)
 

@@ -79,13 +79,15 @@ each file self-contained): `simulator/sensor_simulator.py:SENSORS` and
 - The simulator uses `ingest_record_nowait` (at-least-once) — this is
   intentional per `docs/ARCHITECTURE.md` "Non-goals". Don't switch to sync
   `ingest_record` without asking.
-- The simulator calls `stream.flush()` **only at shutdown** (in the `finally`
-  block of `_run_producer`). Mid-loop flushes were removed after profiling
-  showed `flush()` consuming 76% of runtime — it's a blocking network call.
-  The `--flush-every` CLI arg is kept for backward compatibility but is
-  currently ignored. If you re-introduce periodic flushing, do it from a
-  separate daemon thread with a time-based cadence (e.g. every 2 s), not
-  inside the hot producer loop.
+- The simulator calls `stream.flush()` on a **time-based cadence from a
+  background daemon thread** per worker (default every 2 s, via
+  `--flush-interval`). This is intentional: mid-loop flushes consumed 76% of
+  runtime in profiling (`flush()` is a blocking network call), and
+  shutdown-only flushing left records invisible for over a minute. The
+  threaded design decouples flush cadence from record cadence. Don't move
+  `flush()` back into the producer loop. `--flush-interval 0` disables
+  periodic flushing (max throughput, bad freshness — useful only for
+  benchmarking).
 - High throughput is achieved via `--workers N` (multi-processing), not
   threading — each worker is its own process with its own Zerobus stream.
   Tune `N` to physical cores; more hurts. 15k events/s has been measured
