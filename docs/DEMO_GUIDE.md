@@ -5,6 +5,13 @@
 **Prereq**: everything in `docs/SETUP.md` already done, pipeline is `RUNNING`,
 dashboard is open in a browser tab, bronze table is empty.
 
+## List of Databricks Resources already deployed:
+
+- [DLT pipeline](https://e2-demo-field-eng.cloud.databricks.com/pipelines/97ba8148-2c55-48da-bbf0-c9f0bdc3f8fc/updates/03f4cc4f-afaf-47d8-97e6-9887ce359f44?o=1444828305810485)
+- [AIBI Dashboard](https://e2-demo-field-eng.cloud.databricks.com/dashboardsv3/01f13cb61ef41f3194578b863c1539d4/published?o=1444828305810485)
+- [Unity Catalog Schema](https://e2-demo-field-eng.cloud.databricks.com/explore/data/karthik_auto_validator_1/iot?o=1444828305810485&activeListType=TABLE)
+- [Helpful Queries](https://e2-demo-field-eng.cloud.databricks.com/editor/queries/2447239766225356?o=1444828305810485)
+
 ## Pre-show checklist (do these 5 minutes before the call)
 
 - [ ] `source setup/00_env.sh`  (profile + config vars loaded in your terminal)
